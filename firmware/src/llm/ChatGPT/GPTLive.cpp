@@ -6,6 +6,9 @@
 #include "libb64/cdecode.h"
 #include "rootCA/rootCACertificate.h"
 #include "Robot.h"
+#ifdef GPTLIVE_XANGI
+#include "GPTLiveXangi.h"
+#endif
 
 extern m5avatar::Avatar avatar;
 namespace {
@@ -203,7 +206,31 @@ void GPTLive::onTransportConnected()
     sessionFailed = false;
     sessionState.store(SessionState::Idle);
     avatar.setSpeechText("Please touch");
+#ifdef GPTLIVE_XANGI
+    if(diagnosticMode || xangiProbeQueued) return;
+    xangiProbeQueued = true;
+    const auto xangiRequests = xQueueCreate(1, sizeof(const char*));
+    if(!xangiRequests || xTaskCreate(xangiWorker, "gptLiveXangi", 8192, xangiRequests, 1, nullptr) != pdPASS){
+        if(xangiRequests) vQueueDelete(xangiRequests);
+        Serial.println("[GPTLive xangi] Worker initialization failed");
+        return;
+    }
+    const char* text = "Please reply briefly with hello.";
+    xQueueSend(xangiRequests, &text, 0);
+#endif
 }
+
+#ifdef GPTLIVE_XANGI
+void GPTLive::xangiWorker(void* context)
+{
+    const auto requests = static_cast<QueueHandle_t>(context);
+    const char* text = nullptr;
+    xQueueReceive(requests, &text, portMAX_DELAY);
+    runGPTLiveXangiProbe(text);
+    vQueueDelete(requests);
+    vTaskDelete(nullptr);
+}
+#endif
 
 void GPTLive::onTransportDisconnected()
 {

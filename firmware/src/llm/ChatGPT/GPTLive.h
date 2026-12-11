@@ -69,6 +69,11 @@ private:
     bool sendToolResult(const char* callId, const char* output);
     void resetToolCalls();
 
+#ifdef GPTLIVE_XANGI
+    bool xangiProbeQueued = false;
+    static void xangiWorker(void* context);
+#endif
+
     void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length);
     void onTransportConnected();
     void onTransportDisconnected();

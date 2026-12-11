@@ -8,12 +8,15 @@
 
 対象機器はCore2、CoreS3、AtomS3R + Atomic Echo Base。環境・条件付き機能は [platformio.ini](../../platformio.ini) と各利用ガイドに従う。すべての組み合わせを保証するものではない。GPTLive全二重はCoreS3専用。SanoTTSの切替は[利用ガイド](sanotts.md)を参照。
 
+GPT-Liveのxangi連携（設計案）は `m5stack-cores3-realtime` の `GPTLIVE_FULL_DUPLEX` 構成に適用する。ビルドフラグ `GPTLIVE_XANGI` を定義すると `client`（xangi）、未定義では既存の `responses` を選ぶ。方式は各Liveセッションの開始時に指定する。先行検証の接続先は検証用ビルドで与える。
+
 ## 3. 機能一覧と要求対応
 
 | 機能ID | 機能 | 要求 | 設計 |
 | --- | --- | --- | --- |
 | FN-BUILD | 機器別ビルド | REQ-001 | 2章 |
 | FN-CHAT | AI会話 | REQ-002〜004 | [AI会話](#ai会話) |
+| FN-GPTLIVE-XANGI | GPT-Liveからxangiへの委譲（設計案） | REQ-007 | [xangiへのクライアント委譲](#xangiへのクライアント委譲) |
 | FN-CONFIG | YAML設定・サーボ | REQ-005 | 8〜10章 |
 | FN-MOD | ユーザーアプリ拡張 | REQ-006 | 4章 |
 | FN-REMOTE | ESP-NOWリモコン | 未整理 | [ESP-NOW Remote Control Mod](#esp-now-remote-control-mod) |
@@ -60,6 +63,49 @@ GPT-Liveの音声経路では接続状態とセッション状態を分ける。
 停止要求では入力と再生を停止・破棄し、session.closeを送ってイベント受信を続ける（Stopping...）。session.closedの最終usage.seconds、終了理由、セッションIDをログに残して切断する。利用量の更新は累積値の上書きとし加算しない。開始待ちと終了待ちは各15秒で打ち切り、終了イベント前の切断・タイムアウトは最終利用量未確定として扱う。モード停止でもWebSocketタスクが終了待ちを処理してから休止する。明示停止は委譲中処理の完了を待たず、session.closeにより待機中のバックエンド処理が中断される場合がある。次回は新しい接続・セッションを作り、forkや新たな履歴引き継ぎは行わない。実装・確認記録は[ステアリング](../codex/steering/20261021-gptlive-session-lifecycle.md)を参照する。
 
 無会話タイムアウトは60000 ms固定とし、session.startedで最終会話時刻を初期化する。Activeかつ録音要求が有効な間、session.input_transcript.delta／session.output_transcript.deltaの前後空白を除いたテキストが空でなければ、WebSocketタスクが受信時のmillis()で時刻を更新する。符号なし差分で経過を判定し、60秒更新がなければ録音要求を解除して既存の正常終了経路へ進む。音声delta・利用量更新・ツール処理では延長せず、処理中も適用する。終了後は再タッチを必要とする。文字起こしの遅延・欠落・誤認識やAIの自発発話に影響されるため、厳密な無音検出や60秒ちょうどの課金終了は保証しない。
+
+##### xangiへのクライアント委譲
+
+REQ-007の設計案。既存の `GPTLive` でWebSocket接続、セッション開始・終了、音声送受信、無会話タイムアウトを共用する。`sendSessionStart()` では共通の音声・モデル設定を使い、委譲方式とそれに応じた音声モデルへの指示を設定する。`responses` 側は既存のツール登録・`response.event` 処理・`FunctionCall` をそのまま使う。`client` 側は `delegation.type=client` を指定し、先行段階ではxangiによるテキスト応答を対象とする。
+
+1. WebSocketタスクは入力文字起こしを保持し、`session.delegation.created` の `delegation.id` と `offset_ms` を基に対応する依頼文を組み立てる。委譲イベント自体に依頼本文は含まれない。文字起こしが遅れて届く場合は期限付きで待ち、対応する依頼文を特定できた場合だけ送る。
+2. xangi用ワーカーはSSE購読を確立してから `POST /api/device/inbox` で依頼文を送信する。HTTP応答の `turn_id` と同じ `turn.complete` をSSEから取得する。POSTの応答より先に届いた候補イベントも照合できるよう有界で保持する。
+3. WebSocketタスクは同じLiveセッションの結果だけを受け取り、元の `delegation_id` 付きの `session.commentary.append` で回答を返す。発話用の回答はAPIの上限（1回500トークン）に収める。
+
+HTTP/SSEはxangi用ワーカーが所有し、Live WebSocketの送受信は既存のWebSocketタスクが所有する。タスク間は要求と結果のコピーを渡し、Liveセッションの識別子と委譲IDで対応を取る。先行段階では同時に1件を処理し、処理中の新規委譲には処理中であることを返す。重複IDは再送しない。接続失敗・応答期限切れ・xangiのエラーは有効なLiveセッションへ短い失敗結果として返し、POSTは自動再送しない。セッション終了・切断時には待機を打ち切り、遅れて届いた結果を破棄する。
+
+xangi用ワーカーは [7章のタスク一覧](#task) に記載するFreeRTOSタスク。以下に委譲開始から回答の発話までと、失敗・切断時の流れを示す。
+
+```mermaid
+sequenceDiagram
+    participant Live as GPT-Live
+    participant WS as webSocketLoopTask
+    participant Worker as xangi用ワーカー
+    participant Xangi as xangi
+
+    Live->>WS: 入力文字起こし / session.delegation.created
+    WS->>WS: 委譲に対応する依頼文を特定
+    WS->>Worker: 依頼文・Liveセッション識別子・委譲IDを渡す
+    Worker->>Xangi: GET /api/events/stream
+    Xangi-->>Worker: event ready
+    Worker->>Xangi: POST /api/device/inbox
+    Note over WS,Worker: xangiの応答待ちの間も音声送受信を継続
+    alt xangiが回答
+        Xangi-->>Worker: 受理結果（turn_id）とSSEのturn.complete
+        Worker->>Worker: 同じturn_idの回答を取り出す
+        Worker-->>WS: 回答・Liveセッション識別子・委譲ID
+        WS->>Live: session.commentary.append（回答とdelegation_id）
+        Live-->>WS: 音声応答
+    else 接続失敗・期限切れ・xangiのエラー
+        Worker-->>WS: 失敗結果・Liveセッション識別子・委譲ID
+        WS->>Live: session.commentary.append（Liveセッションが有効な場合）
+    else Liveセッション終了・切断
+        WS->>Worker: 待機を打ち切るよう通知
+        Note over WS,Worker: 終了したセッションの結果は破棄
+    end
+```
+
+[GPT-Liveのクライアント委譲](https://developers.openai.com/api/docs/guides/live-delegation#configure-client-delegation)と[xangiの外部イベントとデバイス入力API](https://github.com/karaage0703/xangi/blob/main/docs/en/events.md)を参照。PCからの疎通確認は[再現手順](../note/xangi-text-conversation.md)を参照。
 
 ##### M5Unifiedの音声APIだけでは同時使用できない理由
 
@@ -173,6 +219,7 @@ Realtime API ビルドでは、Function Calling により AI が会話中の感�
 | battery_check | Battery level check | 2048 | 1 |
 | asyncTtsStreamTask | TTS streaming play | 5 * 1024 | 2 |
 | webSocketLoopTask | WebSocket processing for LLM Realtime API | 6 * 1024 | 3 |
+| gptLiveXangi（先行検証） | `GPTLIVE_XANGI` 有効時のxangi HTTP/SSE通信と応答の照合 | 8192 | 1 |
 | fullDuplexRx | CoreS3 experimental direct I2S RX | 4096 | 3 |
 | fullDuplexTx | CoreS3 experimental direct I2S TX | 4096 | 3 |
 | SanoTTS | SanoTTS parsing, inference, and playback | 16 * 1024 | 2 |
@@ -408,5 +455,7 @@ GPTLiveのPCMリング、I/O待機、タイムアウトは[GPTLive Full Duplex](
 | REQ-004 | FN-CHAT | [AI会話](#ai会話) | 対応サービスで音声入力に対する音声応答を受信・再生できる。 |
 | REQ-005 | FN-CONFIG | 8〜10章 | 対応機器でYAMLの設定が起動時に反映され、シリアルサーボが動作する。 |
 | REQ-006 | FN-MOD | 4章 | 追加したModをビルドし、選択して動かせる。 |
+| REQ-007 | FN-GPTLIVE-XANGI | [xangiへのクライアント委譲](#xangiへのクライアント委譲) | 先にCoreS3から固定文を送信し、xangiの対応する回答を受け取れることを確認する。次にフラグ有無の両構成をビルドする。有効時は音声依頼からxangiの回答の発話まで確認し、遅延・失敗・セッション切断を検証する。無効時は既存の音声対話とResponses経由の関数呼び出しを確認する。 |
+| REQ-008 | FN-GPTLIVE-XANGI | 後続段階の検討事項 | ユーザーによる方式選択を残すか、ビルド時の選択を最終仕様とするかを決定する。現段階ではビルドフラグの設計案でREQ-007を検証する。 |
 
 上記は検証方針であり今回の実施結果ではない。CoreS3のGPTLiveは[専用検証手順](gptlive_full_duplex.md)を参照。AEC・送信マスク未実装による音声回り込みは評価対象。既存資料から移した数値・環境条件は関連機能の変更時にコードや実機と照合する。要求未整理の機能は3章を参照。
