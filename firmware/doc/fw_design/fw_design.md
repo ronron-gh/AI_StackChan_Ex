@@ -68,7 +68,7 @@ GPT-Liveの音声経路では接続状態とセッション状態を分ける。
 
 REQ-007の設計案。既存の `GPTLive` でWebSocket接続、セッション開始・終了、音声送受信、無会話タイムアウトを共用する。`sendSessionStart()` では共通の音声・モデル設定を使い、委譲方式とそれに応じた音声モデルへの指示を設定する。`responses` 側は既存のツール登録・`response.event` 処理・`FunctionCall` をそのまま使う。`client` 側は `delegation.type=client` を指定し、先行段階ではxangiによるテキスト応答を対象とする。
 
-1. WebSocketタスクは入力文字起こしを保持し、`session.delegation.created` の `delegation.id` と `offset_ms` を基に対応する依頼文を組み立てる。委譲イベント自体に依頼本文は含まれない。文字起こしが遅れて届く場合は期限付きで待ち、対応する依頼文を特定できた場合だけ送る。
+1. WebSocketタスクは入力文字起こしを最大32断片保持し、`session.delegation.created` の `delegation.id` と `offset_ms` を基に対応する依頼文を組み立てる。委譲イベント自体に依頼本文は含まれない。単一発話で完結する依頼を対象とし、委譲受信と直近の入力文字起こしから300 ms経過するまで、委譲受信を起点に最大2秒待つ。直近15秒を候補とし、前の回答や処理済み入力を基に候補を絞る。依頼文の上限は1023バイトとし、特定できない場合は聞き直しを促す。
 2. xangi用ワーカーはSSE購読を確立してから `POST /api/device/inbox` で依頼文を送信する。HTTP応答の `turn_id` と同じ `turn.complete` をSSEから取得する。POSTの応答より先に届いた候補イベントも照合できるよう有界で保持する。
 3. WebSocketタスクは同じLiveセッションの結果だけを受け取り、元の `delegation_id` 付きの `session.commentary.append` で回答を返す。発話用の回答はAPIの上限（1回500トークン）に収める。
 
@@ -219,7 +219,7 @@ Realtime API ビルドでは、Function Calling により AI が会話中の感�
 | battery_check | Battery level check | 2048 | 1 |
 | asyncTtsStreamTask | TTS streaming play | 5 * 1024 | 2 |
 | webSocketLoopTask | WebSocket processing for LLM Realtime API | 6 * 1024 | 3 |
-| gptLiveXangi（先行検証） | `GPTLIVE_XANGI` 有効時のxangi HTTP/SSE通信と応答の照合 | 8192 | 1 |
+| gptLiveXangi | `GPTLIVE_XANGI` 有効時のxangi HTTP/SSE通信と応答の照合 | 8192 | 1 |
 | fullDuplexRx | CoreS3 experimental direct I2S RX | 4096 | 3 |
 | fullDuplexTx | CoreS3 experimental direct I2S TX | 4096 | 3 |
 | SanoTTS | SanoTTS parsing, inference, and playback | 16 * 1024 | 2 |

@@ -70,8 +70,29 @@ private:
     void resetToolCalls();
 
 #ifdef GPTLIVE_XANGI
-    bool xangiProbeQueued = false;
+    struct XangiJob {
+        uint32_t generation;
+        char id[128];
+        char text[1024];
+    };
+    struct XangiTranscript {
+        uint32_t start, end;
+        String text;
+    };
+    QueueHandle_t xangiRequests = nullptr, xangiResults = nullptr;
+    std::atomic<uint32_t> xangiGeneration{0};
+    std::vector<XangiTranscript> xangiTranscript;
+    std::vector<String> xangiSeen;
+    String xangiPendingId;
+    uint32_t xangiOffset = 0, xangiRequestedAt = 0, xangiTranscriptAt = 0;
+    uint32_t xangiConsumedUntil = 0, xangiDroppedUntil = 0, xangiOutputEnd = 0;
+    bool xangiBusy = false;
+    bool initXangi();
     static void xangiWorker(void* context);
+    void handleXangiEvent(const String& type);
+    void processXangi();
+    void resetXangi();
+    void sendXangiResult(const char* id, const char* text);
 #endif
 
     void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length);

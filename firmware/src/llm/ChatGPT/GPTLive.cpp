@@ -6,9 +6,6 @@
 #include "libb64/cdecode.h"
 #include "rootCA/rootCACertificate.h"
 #include "Robot.h"
-#ifdef GPTLIVE_XANGI
-#include "GPTLiveXangi.h"
-#endif
 
 extern m5avatar::Avatar avatar;
 namespace {
@@ -68,8 +65,13 @@ GPTLive::GPTLive(llm_param_t param)
   }
   load_role();
 
+#ifdef GPTLIVE_XANGI
+  if(!diagnosticMode && !initXangi())
+    Serial.println("[GPTLive] xangi worker initialization failed");
+#else
   if(!diagnosticMode && !initTools())
     Serial.println("[GPTLive] Function tool initialization failed");
+#endif
 
 
   // WebSocket connect
@@ -120,9 +122,14 @@ void GPTLive::onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length)
                 text.trim();
                 if(!text.isEmpty()) lastConversationAt = millis();
             }
-        }else if(type == "response.event"){
+        }
+#ifdef GPTLIVE_XANGI
+        handleXangiEvent(type);
+#else
+        else if(type == "response.event"){
             handleBackendEvent();
         }
+#endif
         break;
     }
     case WStype_ERROR:
@@ -136,10 +143,22 @@ void GPTLive::onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length)
 
 bool GPTLive::sendSessionStart()
 {
+#ifdef GPTLIVE_XANGI
+    if(!xangiRequests) return false;
+#else
     if(!toolTask) return false;
+#endif
     SpiRamJsonDocument doc(64 * 1024);
     if(deserializeJson(doc, session_start)) return false;
     doc["session"]["store"] = false;
+#ifdef GPTLIVE_XANGI
+    JsonObject delegation = doc["session"]["delegation"];
+    delegation.clear();
+    delegation["type"] = "client";
+    doc["session"]["instructions"] = role + " " + systemRole + " " + userInfo +
+        "\nGenerate <|SpawnThinking|> when the user makes a self-contained request for research, "
+        "current information, or asks to consult xangi. Speak the delegated result when it arrives.";
+#else
     doc["session"]["instructions"] = role + " " + systemRole + " " + userInfo +
         "\nDelegation policy: Generate <|SpawnThinking|> when a request needs current information, "
         "web search, device functions (date/time, volume, brightness, expression, timers), "
@@ -150,6 +169,7 @@ bool GPTLive::sendSessionStart()
         "Return verified results or a concise error. Do not retry actions automatically.";
     backend["parallel_tool_calls"] = false;
     for(JsonObject definition : toolDefinitions.as<JsonArray>()) backend["tools"].add(definition);
+#endif
     if(doc.overflowed() || measureJson(doc) > 60 * 1024) return false;
     String json;
     serializeJson(doc, json);
@@ -206,31 +226,7 @@ void GPTLive::onTransportConnected()
     sessionFailed = false;
     sessionState.store(SessionState::Idle);
     avatar.setSpeechText("Please touch");
-#ifdef GPTLIVE_XANGI
-    if(diagnosticMode || xangiProbeQueued) return;
-    xangiProbeQueued = true;
-    const auto xangiRequests = xQueueCreate(1, sizeof(const char*));
-    if(!xangiRequests || xTaskCreate(xangiWorker, "gptLiveXangi", 8192, xangiRequests, 1, nullptr) != pdPASS){
-        if(xangiRequests) vQueueDelete(xangiRequests);
-        Serial.println("[GPTLive xangi] Worker initialization failed");
-        return;
-    }
-    const char* text = "Please reply briefly with hello.";
-    xQueueSend(xangiRequests, &text, 0);
-#endif
 }
-
-#ifdef GPTLIVE_XANGI
-void GPTLive::xangiWorker(void* context)
-{
-    const auto requests = static_cast<QueueHandle_t>(context);
-    const char* text = nullptr;
-    xQueueReceive(requests, &text, portMAX_DELAY);
-    runGPTLiveXangiProbe(text);
-    vQueueDelete(requests);
-    vTaskDelete(nullptr);
-}
-#endif
 
 void GPTLive::onTransportDisconnected()
 {
@@ -342,7 +338,11 @@ bool GPTLive::processSessionLifecycle(bool stopping)
     }else if(state == SessionState::Disconnected){
         recordingRequested.store(false);
     }
+#ifdef GPTLIVE_XANGI
+    processXangi();
+#else
     processToolResults();
+#endif
     switch(sessionState.load()){
     case SessionState::Idle: avatar.setSpeechText("Please touch"); break;
     case SessionState::Starting: avatar.setSpeechText("Starting..."); break;
@@ -580,6 +580,9 @@ String GPTLive::executeTool(ToolJob& job)
 
 void GPTLive::resetToolCalls()
 {
+#ifdef GPTLIVE_XANGI
+    resetXangi();
+#endif
     toolGeneration.fetch_add(1);
     ToolJob* job = nullptr;
     if(toolRequests) while(xQueueReceive(toolRequests, &job, 0) == pdTRUE){
