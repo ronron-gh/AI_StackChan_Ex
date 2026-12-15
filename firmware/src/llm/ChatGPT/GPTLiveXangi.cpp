@@ -235,17 +235,24 @@ void GPTLive::processXangi()
         sendXangiResult(job.id, job.text[0] ? job.text : "xangi did not return an answer.");
     }
     if(xangiPendingId.isEmpty()) return;
+
+    // 端末の受信時間軸。委譲と最後の入力断片のうち、後に届いた方から300 ms待つ。
+    // 断片が追加で届いても、待機の上限は委譲受信から2秒。
     const uint32_t now = millis();
     const uint32_t elapsed = now - xangiRequestedAt;
     const bool settled = elapsed >= 300 && now - xangiTranscriptAt >= 300;
     if(elapsed < 2000 && !settled) return;
 
+    // 受信順が前後しても、発話の開始順に断片をつなぐ。
     std::stable_sort(xangiTranscript.begin(), xangiTranscript.end(),
         [](const XangiTranscript& a, const XangiTranscript& b){ return a.start < b.start; });
     String text;
+    // Liveセッションの時間軸。委譲時刻 (offset_ms) の直前15秒を候補とし、
+    // 前回までに使った入力や委譲前に終わった応答を境に、対象範囲を絞る。
     uint32_t lowerBound = std::max(xangiConsumedUntil, xangiOffset > 15000 ? xangiOffset - 15000 : 0);
     if(xangiOutputEnd <= xangiOffset) lowerBound = std::max(lowerBound, xangiOutputEnd);
     uint32_t consumed = lowerBound;
+    // 対象範囲に保持できなかった断片があれば、不完全な依頼を送らない。
     bool complete = settled && xangiDroppedUntil <= lowerBound;
     for(const auto& entry : xangiTranscript){
         if(entry.end <= lowerBound || entry.start > xangiOffset) continue;
@@ -256,6 +263,7 @@ void GPTLive::processXangi()
         }
     }
     text.trim();
+    // 対象の断片がまだなければ、遅れて届く可能性があるため上限まで待つ。
     if(elapsed < 2000 && text.isEmpty() && complete) return;
 
     job.generation = xangiGeneration.load();
