@@ -13,6 +13,8 @@
 - [Function Calling及びMCP](#function-calling及びmcp)
 - [TTSとの組み合わせ (OpenAI Realtimeのみ)](#ttsとの組み合わせ-openai-realtimeのみ)
   - [設定方法](#設定方法)
+- [GPT-Liveのバックエンドとしてxangiを使う](#gpt-liveのバックエンドとしてxangiを使う)
+  - [準備とビルド](#準備とビルド)
 
 ## 概要
 Realtime APIを利用することで、従来よりもリアルタイムに近い応答速度で会話を楽しむことができます。各デバイス毎の対応APIは下表の通りです。  
@@ -155,7 +157,7 @@ build_flags =
 
 SDカードの/app/AiStackChanEx/SC_ExConfig.yaml で使用したいTTSを設定(現状、Web UIでのTTS設定は対応していません)。
 
-> - AquelTalkを使用する場合は別途[こちら](./tts_aquestalk.md)に記載している設定も必要です。
+> - AquesTalkを使用する場合は別途[こちら](./tts_aquestalk.md)に記載している設定も必要です。
 > - SanoTTS-jpを使用する場合は別途[こちら](./tts_sanotts.md)に記載している設定も必要です。
 
 ```yaml
@@ -173,3 +175,21 @@ tts:
   #voice: ""                         # AquesTalk/SanoTTS-jp (voiceは未対応)
 
 ```
+
+## GPT-Liveのバックエンドとしてxangiを使う
+
+[xangi](https://github.com/karaage0703/xangi) は、からあげ氏が開発するAIアシスタント基盤です。CodexやClaude CodeなどのAIエージェントを、Webチャットなどから利用できます。この構成では、GPT-Liveが音声対話を担当し、委譲した依頼をテキストでxangiに送ります。xangiの回答はGPT-Liveが音声で返します。
+
+### 準備とビルド
+
+1. CoreS3からHTTPで接続できるPCなどでxangiを起動します。構築方法は[xangiのGitHubページ](https://github.com/karaage0703/xangi#クイックスタート)や、からあげ氏の電子書籍『生活に溶け込むAI — AIエージェントで作る、自分だけのアシスタント』を参照してください。書籍へのリンクは[xangiのGitHubページ](https://github.com/karaage0703/xangi)にあります。
+2. [platformio.ini](../firmware/platformio.ini) の `[env:m5stack-cores3-realtime]` にある `build_flags` で、`-DGPTLIVE_XANGI` と `-DGPTLIVE_XANGI_ENDPOINT` を有効にします。接続先はxangiを動かしているPCのアドレスとポートに置き換えます。既存の `-DGPTLIVE_FULL_DUPLEX` も有効にしておきます。
+
+   ```ini
+   -DGPTLIVE_XANGI
+   -DGPTLIVE_XANGI_ENDPOINT=192.168.1.100:18888
+   ```
+
+3. PlatformIOの `m5stack-cores3-realtime` 環境でビルドし、CoreS3に書き込みます。このページの設定手順に従ってOpenAIを選択し、GPT-Liveの会話を開始します。たとえば「明日の天気を調べて」と話しかけ、xangiのWeb UIで依頼が届いたことと、CoreS3が回答を発話することを確認できます。
+
+従来のResponses構成を使う場合は、`-DGPTLIVE_XANGI` を無効にして再ビルドし、CoreS3に書き込みます。
