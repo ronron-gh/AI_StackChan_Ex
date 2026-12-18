@@ -456,7 +456,7 @@ void GPTLive::webSocketProcess()
         Serial.printf("[FD] Sent=%u samples (continues during output)\n", (unsigned)sentSamples);
         sentLogAt = millis();
     }
-    avatar.setSpeechText(speaking ? "" : "Listening...");
+    avatar.setSpeechText("Listening...");
     delay(1);
 }
 

@@ -64,6 +64,8 @@ GPT-Liveの音声経路では接続状態とセッション状態を分ける。
 
 無会話タイムアウトは60000 ms固定とし、session.startedで最終会話時刻を初期化する。Activeかつ録音要求が有効な間、session.input_transcript.delta／session.output_transcript.deltaの前後空白を除いたテキストが空でなければ、WebSocketタスクが受信時のmillis()で時刻を更新する。符号なし差分で経過を判定し、60秒更新がなければ録音要求を解除して既存の正常終了経路へ進む。音声delta・利用量更新・ツール処理では延長せず、処理中も適用する。終了後は再タッチを必要とする。文字起こしの遅延・欠落・誤認識やAIの自発発話に影響されるため、厳密な無音検出や60秒ちょうどの課金終了は保証しない。
 
+WebSocketタスクは、セッションがActiveで録音を開始した後は、応答音声の再生レベルにかかわらず `Listening...` を表示する。開始待ち・終了待ち・切断・待機中は、既存のセッション状態に応じた表示を使う。適用範囲は `GPTLIVE_FULL_DUPLEX` 構成で、委譲方式は問わない。
+
 ##### xangiへのクライアント委譲
 
 REQ-007の設計案。既存の `GPTLive` でWebSocket接続、セッション開始・終了、音声送受信、無会話タイムアウトを共用する。`sendSessionStart()` では共通の音声・モデル設定を使い、委譲方式とそれに応じた音声モデルへの指示を設定する。`responses` 側は既存のツール登録・`response.event` 処理・`FunctionCall` をそのまま使う。`client` 側は `delegation.type=client` を指定し、先行段階ではxangiによるテキスト応答を対象とする。
