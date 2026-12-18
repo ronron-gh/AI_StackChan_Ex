@@ -1,45 +1,45 @@
-# FW Design Information
-Notes on FW design, etc.
+# AI Stack-chan Ex FW機能設計書
 
-- [Task](#task)
-- [Mod](#mod)
-  - [ESP-NOW Remote Control Mod](#esp-now-remote-control-mod)
-  - [GPTLive Full Duplex](#gptlive-full-duplex)
-- [Function Calling](#function-calling)
-  - [Avatar Expression](#avatar-expression)
-- [Wi-Fi config portal](#wi-fi-config-portal)
-- [Web App](#web-app)
-  - [Home page](#home-page)
-  - [Config page](#config-page)
-  - [Personalize page](#personalize-page)
-- [Status Monitor](#status-monitor)
-- [Head Touch Sensor](#head-touch-sensor)
+## 1. 文書の目的と適用範囲
 
+[要求仕様書](../requirement.md)を満たす設計と既存設計資料に記載された契約を整理する。移行時に全構成の実装・実機を再確認したものではない。
 
-## Task
+## 2. 動作前提・構成と設定
 
-| Task name | function | Stack size [bytes] | Priority |
+対象機器はCore2、CoreS3、AtomS3R + Atomic Echo Base。環境・条件付き機能は [platformio.ini](../../platformio.ini) と各利用ガイドに従う。すべての組み合わせを保証するものではない。GPTLive全二重はCoreS3専用。SanoTTSの切替は[利用ガイド](sanotts.md)を参照。
+
+GPT-Liveのxangi連携（設計案）は `m5stack-cores3-realtime` の `GPTLIVE_FULL_DUPLEX` 構成に適用する。ビルドフラグ `GPTLIVE_XANGI` を定義すると `client`（xangi）、未定義では既存の `responses` を選ぶ。方式は各Liveセッションの開始時に指定する。先行検証の接続先は検証用ビルドで与える。
+
+## 3. 機能一覧と要求対応
+
+| 機能ID | 機能 | 要求 | 設計 |
 | --- | --- | --- | --- |
-| loopTask | Arduino loop task | 8192 | 1 |
-| drawLoop | Avatar control | 4 * 1024 | 2 |
-| facialLoop | Avatar control | 1024 | 2 |
-| lipSync | Lip Sync for avatar| 2048 | 2 |
-| servo | Servo control synchronized with the avatar | 2048 | 1 |
-| battery_check | Battery level check | 2048 | 1 |
-| asyncTtsStreamTask | TTS streaming play | 5 * 1024 | 2 |
-| webSocketLoopTask | WebSocket processing for LLM Realtime API | 6 * 1024 | 3 |
-| fullDuplexRx | CoreS3 experimental direct I2S RX | 4096 | 3 |
-| fullDuplexTx | CoreS3 experimental direct I2S TX | 4096 | 3 |
-| SanoTTS | SanoTTS parsing, inference, and playback | 16 * 1024 | 2 |
+| FN-BUILD | 機器別ビルド | REQ-001 | 2章 |
+| FN-CHAT | AI会話 | REQ-002〜004 | [AI会話](#ai会話) |
+| FN-GPTLIVE-XANGI | GPT-Liveからxangiへの委譲（設計案） | REQ-007 | [xangiへのクライアント委譲](#xangiへのクライアント委譲) |
+| FN-CONFIG | YAML設定・サーボ | REQ-005 | 8〜10章 |
+| FN-MOD | ユーザーアプリ拡張 | REQ-006 | 4章 |
+| FN-REMOTE | ESP-NOWリモコン | 未整理 | [ESP-NOW Remote Control Mod](#esp-now-remote-control-mod) |
+| FN-TOOLS | 会話からの機能呼び出し | 未整理 | [Function Calling](#function-calling) |
+| FN-STATUS | 状態表示 | 未整理 | [Status Monitor](#status-monitor) |
+| FN-TOUCH | ヘッドタッチ | 未整理 | [Head Touch Sensor](#head-touch-sensor) |
 
-SanoTTS は同期 `stream()` の要求を専用ワーカーで直列処理する。CoreS3 の SanoTTS 環境では `SANOTTS_BUFFERED_PLAYBACK` により、句読点などで分割した各区間の PCM を PSRAM に全量確保・合成してから再生する。M5Unified が現在区間を再生している間に同じワーカーが次区間を合成し、2個のPCMバッファを交互に再利用する。1区間は最大30秒で約1.26 MiB、先行生成時は最大約2.52 MiBのPCMに加え、176 KiBの解析・推論 arenaを使う。次区間用バッファを確保できない場合は現在区間の再生後に直列生成で再試行する。リップシンク用レベルはPCMから作った音量エンベロープを再生時刻で参照する。フラグを外すと先読みと循環バッファによる逐次再生になる。いずれも再生終了後にマイクとスピーカーの元の状態を復元する。切り替え方法は[doc/sanotts.md](sanotts.md) を参照。
+## 4. ソフトウェア構造とライフサイクル
 
-GPTLive の音声出力は追加タスクを作らず、既存の webSocketLoopTask で受信・蓄積・再生要求を処理する。音声 mutex は同じタスクが取得・解放し、再生中は保持する。モード停止要求は atomic フラグで通知し、同タスクが音声の後始末を完了したことを通知してから suspend する。
+[src/main.cpp](../../src/main.cpp) の `setup()` と `loop()` が起動・イベント処理の入口。ユーザーアプリケーション自体は `src/mod`、AI連携は `src/llm`、ハードウェア制御は `src/driver` に置く。Web UIの結線は9章を参照。
 
-`ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE` が有効で `Serial` が HWCDC となる構成では、`setup()` の `M5.begin()` 直後に `Serial.setTxTimeoutMs(0)` を明示設定する。USB 接続のままホストがログを読まなくなった際、送信バッファや送信ロックの待ち時間によって音声処理が滞るのを防ぐ。Realtime API 以外のモードにも適用し、UART Serial や別実装の USB CDC には適用しない。送れないログは一部欠落し得るため、全ログの保存は保証しない。
+## 5. 状態・イベント・競合規則
 
-## Mod
-### ESP-NOW Remote Control Mod
+GPTLiveでは接続状態と会話セッション状態を分ける。タッチの開始・停止条件は[GPTLive Full Duplex](#gptlive-full-duplex)、タスク停止との同期は8章を参照。ESP-NOW Mod中は受信した指令を優先し、視線連動のサーボ制御を抑止する。
+
+## 6. 機能詳細と内部インターフェース
+
+### AI会話
+
+基本会話はSTT → LLM → TTSを連携する。Module LLMではそれらをローカルのモジュールで処理する。Realtime APIは音声データを直接送受信する。サービス選択と対応環境は要求仕様書からリンクする利用ガイドを参照。
+
+### Mod
+#### ESP-NOW Remote Control Mod
 
 初期実装では `src/mod/EspNowRemote` に Receiver 固定の Mod を追加する。
 
@@ -54,17 +54,84 @@ GPTLive の音声出力は追加タスクを作らず、既存の webSocketLoopT
 - ESP-NOW Mod 離脱時は ESP-NOW を停止し、offline mode でなければ Wi-Fi STA の再接続を最大 5 秒待つ。
 
 
-### GPTLive Full Duplex
+#### GPTLive Full Duplex
 
 m5stack-cores3-realtime の GPTLIVE_FULL_DUPLEX フラグが有効な場合、OpenAI選択時に GPTLive を生成する。その他の通常Realtime環境はRealtimeChatGPTを使う。接続・セッション管理・音声送受信をGPTLiveに集約し、RealtimeLLMBaseを直接継承する。GPTLiveの宣言・実装はGPTLIVE_FULL_DUPLEX有効時に限定し、既存のCoreS3・非TTS制約を維持する。
 
 GPT-Liveの音声経路では接続状態とセッション状態を分ける。CONNECTEDでは接続済み待機（Please touch）となり、タッチによる要求をWebSocketタスクが受けてsession.startを一度送る（Starting...）。storeはfalseを明示し、session.started後にだけ音声を送信する（Listening...）。開始待ち・終了待ちの重複タッチは無視し、通信断やモード復帰で課金セッションを自動開始しない。
 
-停止要求では入力と再生を停止・破棄し、session.closeを送ってイベント受信を続ける（Stopping...）。session.closedの最終usage.seconds、終了理由、セッションIDをログに残して切断する。利用量の更新は累積値の上書きとし加算しない。開始待ちと終了待ちは各15秒で打ち切り、終了イベント前の切断・タイムアウトは最終利用量未確定として扱う。モード停止でもWebSocketタスクが終了待ちを処理してから休止する。明示停止は委譲中処理の完了を待たず、session.closeにより待機中のバックエンド処理が中断される場合がある。次回は新しい接続・セッションを作り、forkや新たな履歴引き継ぎは行わない。実装・確認記録は[ステアリング](codex/steering/20261021-gptlive-session-lifecycle.md)を参照する。
+停止要求では入力と再生を停止・破棄し、session.closeを送ってイベント受信を続ける（Stopping...）。session.closedの最終usage.seconds、終了理由、セッションIDをログに残して切断する。利用量の更新は累積値の上書きとし加算しない。開始待ちと終了待ちは各15秒で打ち切り、終了イベント前の切断・タイムアウトは最終利用量未確定として扱う。モード停止でもWebSocketタスクが終了待ちを処理してから休止する。明示停止は委譲中処理の完了を待たず、session.closeにより待機中のバックエンド処理が中断される場合がある。次回は新しい接続・セッションを作り、forkや新たな履歴引き継ぎは行わない。実装・確認記録は[ステアリング](../codex/steering/20261021-gptlive-session-lifecycle.md)を参照する。
 
 無会話タイムアウトは60000 ms固定とし、session.startedで最終会話時刻を初期化する。Activeかつ録音要求が有効な間、session.input_transcript.delta／session.output_transcript.deltaの前後空白を除いたテキストが空でなければ、WebSocketタスクが受信時のmillis()で時刻を更新する。符号なし差分で経過を判定し、60秒更新がなければ録音要求を解除して既存の正常終了経路へ進む。音声delta・利用量更新・ツール処理では延長せず、処理中も適用する。終了後は再タッチを必要とする。文字起こしの遅延・欠落・誤認識やAIの自発発話に影響されるため、厳密な無音検出や60秒ちょうどの課金終了は保証しない。
 
-#### M5Unifiedの音声APIだけでは同時使用できない理由
+WebSocketタスクは、セッションがActiveで録音を開始した後は、応答音声の再生レベルにかかわらず `Listening...` を表示する。開始待ち・終了待ち・切断・待機中は、既存のセッション状態に応じた表示を使う。適用範囲は `GPTLIVE_FULL_DUPLEX` 構成で、委譲方式は問わない。
+
+##### xangiへのクライアント委譲
+
+REQ-007の設計案。既存の `GPTLive` でWebSocket接続、セッション開始・終了、音声送受信、無会話タイムアウトを共用する。`sendSessionStart()` では共通の音声・モデル設定を使い、委譲方式とそれに応じた音声モデルへの指示を設定する。`responses` 側は既存のツール登録・`response.event` 処理・`FunctionCall` をそのまま使う。`client` 側は `delegation.type=client` を指定し、先行段階ではxangiによるテキスト応答を対象とする。
+
+1. WebSocketタスクは、ユーザーの発話を文字起こししたテキストからxangiに送る依頼文を組み立てる。単一の発話で完結する依頼を対象とする。
+   - **文字起こしの断片**は、GPT-Liveが話し声を順次文字に変換して送るテキストの一部分。各 `session.input_transcript.delta` イベントには、その部分のテキスト（`delta`）と、発話の開始・終了位置（`start_ms`、`end_ms`）が入る。たとえば「明日の天気を」と「調べて」が別々に届く。WebSocketタスクは最大32断片を保持する。
+   - **`offset_ms`** は、Liveセッション内の時間軸上で委譲が発生した位置をミリ秒で表す。委譲イベント `session.delegation.created` にはこの時刻と委譲を識別する `delegation.id` が入り、依頼本文は文字起こしから取り出す。
+   - **依頼文の組み立て**では、委譲受信と直近の断片受信の両方から300 ms経つのを、委譲受信から最大2秒待つ。委譲時刻の直前15秒にかかる断片のうち、委譲時刻までに始まったものを候補にする。すでに委譲に使った入力や、委譲前に終わった応答より前の入力を除き、残った断片を開始順につなぐ。上の例では「明日の天気を調べて」をxangiへ送る。依頼文の上限は1023バイトとし、特定できない場合は聞き直しを促す。
+   15秒はLiveセッション上で文字起こしを探す範囲。300 msと2秒は端末でイベントを受け取ってからの待ち時間。以下は委譲イベントの後に最後の断片が届く例で、図の横幅は縮尺を表さない。
+
+   ```text
+   Liveセッション上の時刻 ────────────────────────────────────→
+
+   offset_ms − 15秒                              offset_ms
+          │◀────── 文字起こしを探す範囲（15秒）──────▶│ 委譲が発生
+          │           [明日の天気を] [調べて]        │
+
+   端末でイベントを受信してからの経過時間 ────────────────────→
+
+          0 ms         +200 ms        +500 ms         +2秒
+          │ 委譲を受信     │ 最後の断片を受信  │ 組み立て開始    │ 待機の上限
+          │               │◀─── 300 ms ───▶│
+          │◀──────────────── 最大2秒 ─────────────────▶│
+   ```
+
+   組み立てに進めるのは、委譲イベントと最後の断片のうち、後に受信した方から300 ms経過した時点。図の例では最後の断片が委譲受信の200 ms後に届くため、委譲受信から500 msで組み立てる。断片がさらに届けば300 msの起点が移るが、2秒の上限は委譲受信から数える。上限までに依頼文を特定できなければ聞き直しを促す。
+
+2. xangi用ワーカーはSSE購読を確立してから `POST /api/device/inbox` で依頼文を送信する。HTTP応答の `turn_id` と同じ `turn.complete` をSSEから取得する。POSTの応答より先に届いた候補イベントも照合できるよう有界で保持する。
+3. WebSocketタスクは同じLiveセッションの結果だけを受け取り、元の `delegation_id` 付きの `session.commentary.append` で回答を返す。発話用の回答はAPIの上限（1回500トークン）に収める。
+
+HTTP/SSEはxangi用ワーカーが所有し、Live WebSocketの送受信は既存のWebSocketタスクが所有する。タスク間は要求と結果のコピーを渡し、Liveセッションの識別子と委譲IDで対応を取る。先行段階では同時に1件を処理し、処理中の新規委譲には処理中であることを返す。重複IDは再送しない。接続失敗・応答期限切れ・xangiのエラーは有効なLiveセッションへ短い失敗結果として返し、POSTは自動再送しない。セッション終了・切断時には待機を打ち切り、遅れて届いた結果を破棄する。
+
+xangi用ワーカーは [7章のタスク一覧](#task) に記載するFreeRTOSタスク。以下に委譲開始から回答の発話までと、失敗・切断時の流れを示す。
+
+```mermaid
+sequenceDiagram
+    participant Live as GPT-Live
+    participant WS as webSocketLoopTask
+    participant Worker as xangi用ワーカー
+    participant Xangi as xangi
+
+    Live->>WS: 入力文字起こし / session.delegation.created
+    WS->>WS: 委譲に対応する依頼文を特定
+    WS->>Worker: 依頼文・Liveセッション識別子・委譲IDを渡す
+    Worker->>Xangi: GET /api/events/stream
+    Xangi-->>Worker: event ready
+    Worker->>Xangi: POST /api/device/inbox
+    Note over WS,Worker: xangiの応答待ちの間も音声送受信を継続
+    alt xangiが回答
+        Xangi-->>Worker: 受理結果（turn_id）とSSEのturn.complete
+        Worker->>Worker: 同じturn_idの回答を取り出す
+        Worker-->>WS: 回答・Liveセッション識別子・委譲ID
+        WS->>Live: session.commentary.append（回答とdelegation_id）
+        Live-->>WS: 音声応答
+    else 接続失敗・期限切れ・xangiのエラー
+        Worker-->>WS: 失敗結果・Liveセッション識別子・委譲ID
+        WS->>Live: session.commentary.append（Liveセッションが有効な場合）
+    else Liveセッション終了・切断
+        WS->>Worker: 待機を打ち切るよう通知
+        Note over WS,Worker: 終了したセッションの結果は破棄
+    end
+```
+
+[GPT-Liveのクライアント委譲](https://developers.openai.com/api/docs/guides/live-delegation#configure-client-delegation)と[xangiの外部イベントとデバイス入力API](https://github.com/karaage0703/xangi/blob/main/docs/en/events.md)を参照。PCからの疎通確認は[再現手順](../note/xangi-text-conversation.md)を参照。
+
+##### M5Unifiedの音声APIだけでは同時使用できない理由
 
 CoreS3の内蔵マイクはES7210（ADC）、スピーカーはAW88298（デジタル入力アンプ）を通してESP32-S3に接続される。録音データと再生データの線は独立しているが、BCLKとWS（LRCK）は両ICで共有する。このため、録音と再生を同時に行うには、共通のクロックとフレーム形式でTX／RXを動作させる必要がある。
 
@@ -72,9 +139,9 @@ CoreS3の内蔵マイクはES7210（ADC）、スピーカーはAW88298（デジ�
 
 また、別々のI2Sポートへ割り当てるだけでは、同じBCLK／WS配線を二つの独立したマスターで駆動する問題が残る。ここでの制約は、CoreS3の共有配線と、このバージョンのMic／Speakerがポートを個別管理する方式の組合せにある。音声ICやESP32-S3自体が全二重に対応できないという意味ではない。
 
-#### 共有クロックによる全二重I2Sへの切り替え
+##### 共有クロックによる全二重I2Sへの切り替え
 
-音声入出力を[CoreS3FullDuplexAudio](../src/driver/CoreS3FullDuplexAudio.cpp)に集約し、ESP-IDFの`driver/i2s.h`を直接使ってI2S0を`I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX`で一度だけ初期化する。I2S0への変更はESP32-S3内部のポート選択であり、CoreS3基板の配線変更は不要。同じポートが作るBCLK／WSに同期して、独立したデータ線で録音と再生を同時に進める。
+音声入出力を[CoreS3FullDuplexAudio](../../src/driver/CoreS3FullDuplexAudio.cpp)に集約し、ESP-IDFの`driver/i2s.h`を直接使ってI2S0を`I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX`で一度だけ初期化する。I2S0への変更はESP32-S3内部のポート選択であり、CoreS3基板の配線変更は不要。同じポートが作るBCLK／WSに同期して、独立したデータ線で録音と再生を同時に進める。
 
 ```mermaid
 flowchart LR
@@ -108,7 +175,7 @@ GPIOのDIN／DOUTと入出力方向はESP32-S3基準。図のBCLK／WSは同じ�
 
 照合元はM5Unified 0.2.15の`M5Unified.cpp`（CoreS3のピン／ポートと音声IC設定）、`utility/Mic_Class.cpp`／`utility/Speaker_Class.cpp`（各方向のI2S管理）、および現行の`CoreS3FullDuplexAudio::begin()`／`initCodecs()`／`end()`。利用・確認手順は[GPTLive全二重通信](gptlive_full_duplex.md)を参照する。
 
-#### バッファ・タスクと競合制御
+##### バッファ・タスクと競合制御
 
 - WebSocketタスクが音声mutexを待たずに取得し、既存M5音声を終了して直接I2Sを開始する。同じタスクが終了・復元・mutex解放まで担当する。実験ビルドの効果音／アラーム音はmutexを取得できなければスキップし、UIタスクを所有権待ちで止めない。WakeWordはビルドフラグで無効、非TTS構成なので非同期TTSは起動しない。別TTSのRobot::speechも実験フラグ内で無効化し、/speechは503を返す。
 - fullDuplexRxは20 ms（480 sample）ずつ継続収集し、世代番号付き8窓のFreeRTOSキューへ渡す。WebSocketタスクだけがloop／sendを行い、1回最大2窓を送信する。入力キュー満杯時は新着窓を破棄し、RXdropへ計上する。I2Sの部分readは同じ窓へ蓄積する。停止中・古い世代の窓は送信しない。
@@ -120,10 +187,9 @@ GPIOのDIN／DOUTと入出力方向はESP32-S3基準。図のBCLK／WSは同じ�
 
 任意の GPTLIVE_FULL_DUPLEX_TEST_TONE フラグでは、タッチで100 msのテスト音と連続RXを動かす単独診断モードとなり、WebSocket処理・API送信は行わない。通常ビルドでも診断コードの型・構文をコンパイルし、無効時は実行しない。
 
+### Function Calling
 
-## Function Calling
-
-### GPT-Live
+#### GPT-Live
 
 GPTLIVE_FULL_DUPLEX構成では、組み込み関数と有効・接続済みMCPクライアントのツールを`session.delegation.responses.tools`へResponses形式で登録する。web_searchは維持し、関数の実行には既存のFunctionCallを使う。音声モデルには委譲条件を、バックエンドにはロール・メモリ情報・関数利用方針を渡す。`parallel_tool_calls=false`でローカル実行を直列化する。音声入力を再取得するask／WakeWord関連関数は登録しない。名前の衝突・定義の不整合・初期化失敗時はセッションを開始しない。
 
@@ -135,7 +201,7 @@ WebSocketタスクが`response.event`内の`response.output_item.done`を処理�
 
 GPT-Live用MCPクライアントには30秒の応答待ちタイムアウトを設定する。接続・HTTP処理のブロック時間は別途加わる。タイムアウトは実行結果未確定として返し、自動再実行しない。他サービスのクライアントは省略引数0で従来の待機動作を維持する。
 
-### Avatar Expression
+#### Avatar Expression
 
 Realtime API ビルドでは、Function Calling により AI が会話中の感情に合わせて Avatar の表情を変更できる。
 
@@ -153,27 +219,53 @@ Realtime API ビルドでは、Function Calling により AI が会話中の感�
   - `json_Functions` は通常 ChatGPT や Gemini Live からも参照されるため、この関数の schema と実行処理は `#if defined(REALTIME_API)` で限定する。
   - `systemRole_realtimeAvatarExpression` は Realtime 系 LLM の `load_role()` で `systemRole_memory` または `systemRole_noMemory` に追加する。
 
+### Head Touch Sensor
 
-## Wi-Fi config portal
+`src/driver/HeadTouchSensor.*` provides the shared polling driver for the official CoreS3 head touch sensor.
 
-SmartConfig は使わず、起動時の Wi-Fi 接続元は YAML の `wifi.ssid` / `wifi.password` のみにする。
+- The driver owns Si12T initialization, 3ch sampling, and gesture detection.
+- `AiStackChanMod` and `RealtimeAiMod` call `HeadTouchSensor::update()` from `idle()`.
+- `SwipeForward` and `SwipeBackward` are treated as pet gestures.
+- Each Mod keeps its own 3 second Happy expression timeout so the driver does not depend on Avatar.
+- On non-CoreS3 builds, or when Si12T is not found, the driver is a no-op and normal Mod behavior continues.
 
-- SD に設定 YAML がある場合は SD を優先する。
-- SD が無い、または主要 YAML が無い場合は SPIFFS の YAML を使う。
-- `SC_ExConfig.yaml`、`SC_SecConfig.yaml`、`SC_BasicConfig.yaml` の一式が揃っていない場合は通常機能を起動しない。
-  - `REALTIME_API` ビルドでは、`SC_SecConfig.yaml` がある場合は Wi-Fi 接続だけ試し、成功したら STA 接続上で設定 Web を起動する。
-  - `REALTIME_API` ビルドでは、Wi-Fi 接続できない場合、または `SC_SecConfig.yaml` も無い場合は Config AP を起動する。
-  - `REALTIME_API` 以外のビルドでは、不完全な設定を画面に表示し、そのまま待機する。
-- 設定一式が揃っている通常起動時は、`wifi.ssid` が空、または接続に失敗した場合に画面上で Config AP 起動または Offline 起動を選ぶ。
-- Config AP は SSID `StackChanEx-Config-NNNNNN`、password `stackchan` で起動し、`http://192.168.4.1/` の QR コードを画面に表示する。SSID 末尾の 6 桁数字は AP 起動時に生成する。
-- AP モード中は会話機能は offline 相当として扱うが、Web サーバーは動かし続ける。
-- AtomS3R は画面が小さいため QR コードは表示せず、Wi-Fi 接続失敗時は Config AP を直接起動する。
+## 7. タスク・割り込み・実行順序
 
+### Task
 
-## Web App
+| Task name | function | Stack size [bytes] | Priority |
+| --- | --- | --- | --- |
+| loopTask | Arduino loop task | 8192 | 1 |
+| drawLoop | Avatar control | 4 * 1024 | 2 |
+| facialLoop | Avatar control | 1024 | 2 |
+| lipSync | Lip Sync for avatar| 2048 | 2 |
+| servo | Servo control synchronized with the avatar | 2048 | 1 |
+| battery_check | Battery level check | 2048 | 1 |
+| asyncTtsStreamTask | TTS streaming play | 5 * 1024 | 2 |
+| webSocketLoopTask | WebSocket processing for LLM Realtime API | 6 * 1024 | 3 |
+| gptLiveXangi | `GPTLIVE_XANGI` 有効時のxangi HTTP/SSE通信と応答の照合 | 8192 | 1 |
+| fullDuplexRx | CoreS3 experimental direct I2S RX | 4096 | 3 |
+| fullDuplexTx | CoreS3 experimental direct I2S TX | 4096 | 3 |
+| SanoTTS | SanoTTS parsing, inference, and playback | 16 * 1024 | 2 |
+
+## 8. データ・通信・同期と所有権
+
+GPTLive の音声出力は追加タスクを作らず、既存の webSocketLoopTask で受信・蓄積・再生要求を処理する。音声 mutex は同じタスクが取得・解放し、再生中は保持する。モード停止要求は atomic フラグで通知し、同タスクが音声の後始末を完了したことを通知してから suspend する。
+
+### 保存処理
+- `SC_SecConfig.yaml` は `StackchanExConfig::saveSecretConfigYaml()` が `deserializeYml()` で構文と `wifi` / `apikey` セクションを検証する。
+- `SC_BasicConfig.yaml` は Servo 関連、`takao_base`、`servo_type` のみを生成する。
+- `SC_ExConfig.yaml` は `llm.type`、`llm.enableMemory`、`llm.mcpServers` を生成する。MCPサーバーは最大5件とし、各要素に `name`、`disabled`、`url`、`port` を保存する。
+- `LLM_N_MCP_SERVERS_MAX` は5とし、設定読込、Web API、MCPクライアント配列で共通の上限として使用する。YAMLに6件以上ある場合は先頭5件だけを読み込む。
+- 保存後は RAM 上の `_secret_config` も更新するが、Wi-Fi 再接続は行わず Web UI から再起動を促す。
+- Save成功時は、設定した値を有効にするため Restart 前に SD カードを抜くよう画面に表示する。
+
+## 9. 外部インターフェース・画面・ログ
+
+### Web App
 WebAPI.cpp のインラインアセンブラ(マクロ：IMPORT_FILE)で incbinフォルダ内のhtmlファイルやjsファイルをプログラム領域に埋め込む。
 
-### Home page
+#### Home page
 Web アプリの入口 `/` として `home.html` を返す。`home.html` には次の 2 つの導線を置く。
 
 - Personalize
@@ -185,7 +277,7 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
 
 設定用 AP モードで QR に載せる URL も `/` とし、スマートフォンで開いた直後に用途を選べるようにする。
 
-### Config page
+#### Config page
 
 - Wi-Fi、AI Service、Servo、MCPs (Option) の設定領域をタブで切り替えて表示する。
 - タブを切り替えても未保存の入力値は保持し、Save は全タブの設定内容をまとめて保存する。
@@ -231,7 +323,7 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
   - Restart ボタン
     - 設定内容をシステムに反映するためのシステムリセットを実行。
 
-#### Servo Setting Details 
+##### Servo Setting Details
 
 - Type
   - ドロップダウン内の以下タイプから選択
@@ -294,7 +386,7 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
 - Enable Takao Base
   - ドロップダウンで true か false を選択。Type選択時は false に初期化。
 
-#### API
+##### API
 - `GET /config`: JSONで現在の設定値を返す。SPIFFS の設定ファイルが無い場合はデフォルト値またはRAM上の設定値を返す。
   - 表示専用の `ui.openaiServiceLabel` は、`GPTLIVE_FULL_DUPLEX` 定義時に `OpenAI GPT-Live`、それ以外に `OpenAI Realtime` を返す。設定画面は読み込み時にサービス番号0の表示名へ反映し、未指定時は従来名を使う。この情報は保存せず、`llm.type` の値は変更しない。
   - `source`: `spiffs` または `none`
@@ -305,16 +397,9 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
 - `POST /config`: POST body の JSON を検証し、SPIFFS に `SC_SecConfig.yaml`、`SC_BasicConfig.yaml`、`SC_ExConfig.yaml` として保存する。
 - `POST /config/restart`: 設定反映のため再起動する。
 
-#### 保存処理
-- `SC_SecConfig.yaml` は `StackchanExConfig::saveSecretConfigYaml()` が `deserializeYml()` で構文と `wifi` / `apikey` セクションを検証する。
-- `SC_BasicConfig.yaml` は Servo 関連、`takao_base`、`servo_type` のみを生成する。
-- `SC_ExConfig.yaml` は `llm.type`、`llm.enableMemory`、`llm.mcpServers` を生成する。MCPサーバーは最大5件とし、各要素に `name`、`disabled`、`url`、`port` を保存する。
-- `LLM_N_MCP_SERVERS_MAX` は5とし、設定読込、Web API、MCPクライアント配列で共通の上限として使用する。YAMLに6件以上ある場合は先頭5件だけを読み込む。
-- 保存後は RAM 上の `_secret_config` も更新するが、Wi-Fi 再接続は行わず Web UI から再起動を促す。
-- Save成功時は、設定した値を有効にするため Restart 前に SD カードを抜くよう画面に表示する。
+設定の永続化は[保存処理](#保存処理)を参照。
 
-
-### Personalize page
+#### Personalize page
 - ファイル構成
   - incbin/personalize.html
   - incbin/personalize.js
@@ -324,7 +409,7 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
   - Role (Custom Instructions)
   - Memory
 
-#### Role (Custom Instructions)
+##### Role (Custom Instructions)
 - 構成
   - フォーム
     - ロール（カスタム指示）の入出力。
@@ -333,7 +418,7 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
 - 画面更新時の動作
   - API /role_get をPOSTし、現在設定されているカスタム指示を取得してフォームに表示する。 
 
-#### Memory
+##### Memory
 - 構成
   - フォーム
     - 取得した記憶内容を表示。
@@ -342,8 +427,8 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
     - 消去を実行する前に、OK/Cancelのダイアログを表示して本当に消去してよいかを確認する。
 - 画面更新時の動作
   - API /memory_get をPOSTし、記憶内容を取得してフォームに表示する。
- 
-## Status Monitor
+
+### Status Monitor
 
 `StatusMonitorMod` shows runtime state in tab form on the avatar sub-window.
 
@@ -357,12 +442,44 @@ The AI Service tab reads `llm.type`, `llm.enableMemory`, and `llm.mcpServers` fr
 The graphical tab header is drawn through `Avatar::updateSubWindowCustom()`. This keeps Avatar running and lets `StatusMonitorMod` render directly into the SubWindow during the Avatar draw cycle.
 The tabs are touch targets. `StatusMonitorMod` owns tab `box_t` hit areas aligned with the drawn tab rectangles, while physical BtnA/BtnC still move to the previous/next tab.
 
-## Head Touch Sensor
+`ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE` が有効で `Serial` が HWCDC となる構成では、`setup()` の `M5.begin()` 直後に `Serial.setTxTimeoutMs(0)` を明示設定する。USB 接続のままホストがログを読まなくなった際、送信バッファや送信ロックの待ち時間によって音声処理が滞るのを防ぐ。Realtime API 以外のモードにも適用し、UART Serial や別実装の USB CDC には適用しない。送れないログは一部欠落し得るため、全ログの保存は保証しない。
 
-`src/driver/HeadTouchSensor.*` provides the shared polling driver for the official CoreS3 head touch sensor.
+## 10. 異常検出・復旧と記録保持
 
-- The driver owns Si12T initialization, 3ch sampling, and gesture detection.
-- `AiStackChanMod` and `RealtimeAiMod` call `HeadTouchSensor::update()` from `idle()`.
-- `SwipeForward` and `SwipeBackward` are treated as pet gestures.
-- Each Mod keeps its own 3 second Happy expression timeout so the driver does not depend on Avatar.
-- On non-CoreS3 builds, or when Si12T is not found, the driver is a no-op and normal Mod behavior continues.
+### Wi-Fi config portal
+
+SmartConfig は使わず、起動時の Wi-Fi 接続元は YAML の `wifi.ssid` / `wifi.password` のみにする。
+
+- SD に設定 YAML がある場合は SD を優先する。
+- SD が無い、または主要 YAML が無い場合は SPIFFS の YAML を使う。
+- `SC_ExConfig.yaml`、`SC_SecConfig.yaml`、`SC_BasicConfig.yaml` の一式が揃っていない場合は通常機能を起動しない。
+  - `REALTIME_API` ビルドでは、`SC_SecConfig.yaml` がある場合は Wi-Fi 接続だけ試し、成功したら STA 接続上で設定 Web を起動する。
+  - `REALTIME_API` ビルドでは、Wi-Fi 接続できない場合、または `SC_SecConfig.yaml` も無い場合は Config AP を起動する。
+  - `REALTIME_API` 以外のビルドでは、不完全な設定を画面に表示し、そのまま待機する。
+- 設定一式が揃っている通常起動時は、`wifi.ssid` が空、または接続に失敗した場合に画面上で Config AP 起動または Offline 起動を選ぶ。
+- Config AP は SSID `StackChanEx-Config-NNNNNN` で起動し、`http://192.168.4.1/` の QR コードを画面に表示する。SSID 末尾の 6 桁数字は AP 起動時に生成する。 接続時に使うパスワードは [src/main.cpp](../../src/main.cpp) の `CONFIG_AP_PASSWORD` を参照。
+- AP モード中は会話機能は offline 相当として扱うが、Web サーバーは動かし続ける。
+- AtomS3R は画面が小さいため QR コードは表示せず、Wi-Fi 接続失敗時は Config AP を直接起動する。
+
+GPTLiveの停止・障害時の資源解放と利用量の扱いは[GPTLive Full Duplex](#gptlive-full-duplex)を参照。
+
+## 11. タイミング・性能・資源
+
+SanoTTS は同期 `stream()` の要求を専用ワーカーで直列処理する。CoreS3 の SanoTTS 環境では `SANOTTS_BUFFERED_PLAYBACK` により、句読点などで分割した各区間の PCM を PSRAM に全量確保・合成してから再生する。M5Unified が現在区間を再生している間に同じワーカーが次区間を合成し、2個のPCMバッファを交互に再利用する。1区間は最大30秒で約1.26 MiB、先行生成時は最大約2.52 MiBのPCMに加え、176 KiBの解析・推論 arenaを使う。次区間用バッファを確保できない場合は現在区間の再生後に直列生成で再試行する。リップシンク用レベルはPCMから作った音量エンベロープを再生時刻で参照する。フラグを外すと先読みと循環バッファによる逐次再生になる。いずれも再生終了後にマイクとスピーカーの元の状態を復元する。切り替え方法は[SanoTTSの再生方式](sanotts.md) を参照。
+
+GPTLiveのPCMリング、I/O待機、タイムアウトは[GPTLive Full Duplex](#gptlive-full-duplex)、スタックと優先度は[タスク表](#task)を参照。
+
+## 12. 検証方針・要求追跡と未解決事項
+
+| 要求 | 機能ID | 設計 | 検証方針 |
+| --- | --- | --- | --- |
+| REQ-001 | FN-BUILD | 2章 | 各対象の基本構成でビルド・起動できる。 |
+| REQ-002 | FN-CHAT | [AI会話](#ai会話) | 発話を入力し、回答を音声で聞ける。 |
+| REQ-003 | FN-CHAT | [AI会話](#ai会話) | 外部AIサービスへ接続せず発話から音声応答まで成立する。 |
+| REQ-004 | FN-CHAT | [AI会話](#ai会話) | 対応サービスで音声入力に対する音声応答を受信・再生できる。 |
+| REQ-005 | FN-CONFIG | 8〜10章 | 対応機器でYAMLの設定が起動時に反映され、シリアルサーボが動作する。 |
+| REQ-006 | FN-MOD | 4章 | 追加したModをビルドし、選択して動かせる。 |
+| REQ-007 | FN-GPTLIVE-XANGI | [xangiへのクライアント委譲](#xangiへのクライアント委譲) | 先にCoreS3から固定文を送信し、xangiの対応する回答を受け取れることを確認する。次にフラグ有無の両構成をビルドする。有効時は音声依頼からxangiの回答の発話まで確認し、遅延・失敗・セッション切断を検証する。無効時は既存の音声対話とResponses経由の関数呼び出しを確認する。 |
+| REQ-008 | FN-GPTLIVE-XANGI | 後続段階の検討事項 | ユーザーによる方式選択を残すか、ビルド時の選択を最終仕様とするかを決定する。現段階ではビルドフラグの設計案でREQ-007を検証する。 |
+
+上記は検証方針であり今回の実施結果ではない。CoreS3のGPTLiveは[専用検証手順](gptlive_full_duplex.md)を参照。AEC・送信マスク未実装による音声回り込みは評価対象。既存資料から移した数値・環境条件は関連機能の変更時にコードや実機と照合する。要求未整理の機能は3章を参照。

@@ -65,8 +65,13 @@ GPTLive::GPTLive(llm_param_t param)
   }
   load_role();
 
+#ifdef GPTLIVE_XANGI
+  if(!diagnosticMode && !initXangi())
+    Serial.println("[GPTLive] xangi worker initialization failed");
+#else
   if(!diagnosticMode && !initTools())
     Serial.println("[GPTLive] Function tool initialization failed");
+#endif
 
 
   // WebSocket connect
@@ -117,9 +122,14 @@ void GPTLive::onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length)
                 text.trim();
                 if(!text.isEmpty()) lastConversationAt = millis();
             }
-        }else if(type == "response.event"){
+        }
+#ifdef GPTLIVE_XANGI
+        handleXangiEvent(type);
+#else
+        else if(type == "response.event"){
             handleBackendEvent();
         }
+#endif
         break;
     }
     case WStype_ERROR:
@@ -133,10 +143,22 @@ void GPTLive::onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length)
 
 bool GPTLive::sendSessionStart()
 {
+#ifdef GPTLIVE_XANGI
+    if(!xangiRequests) return false;
+#else
     if(!toolTask) return false;
+#endif
     SpiRamJsonDocument doc(64 * 1024);
     if(deserializeJson(doc, session_start)) return false;
     doc["session"]["store"] = false;
+#ifdef GPTLIVE_XANGI
+    JsonObject delegation = doc["session"]["delegation"];
+    delegation.clear();
+    delegation["type"] = "client";
+    doc["session"]["instructions"] = role + " " + systemRole + " " + userInfo +
+        "\nGenerate <|SpawnThinking|> when the user makes a self-contained request for research, "
+        "current information, or asks to consult xangi. Speak the delegated result when it arrives.";
+#else
     doc["session"]["instructions"] = role + " " + systemRole + " " + userInfo +
         "\nDelegation policy: Generate <|SpawnThinking|> when a request needs current information, "
         "web search, device functions (date/time, volume, brightness, expression, timers), "
@@ -147,6 +169,7 @@ bool GPTLive::sendSessionStart()
         "Return verified results or a concise error. Do not retry actions automatically.";
     backend["parallel_tool_calls"] = false;
     for(JsonObject definition : toolDefinitions.as<JsonArray>()) backend["tools"].add(definition);
+#endif
     if(doc.overflowed() || measureJson(doc) > 60 * 1024) return false;
     String json;
     serializeJson(doc, json);
@@ -315,7 +338,11 @@ bool GPTLive::processSessionLifecycle(bool stopping)
     }else if(state == SessionState::Disconnected){
         recordingRequested.store(false);
     }
+#ifdef GPTLIVE_XANGI
+    processXangi();
+#else
     processToolResults();
+#endif
     switch(sessionState.load()){
     case SessionState::Idle: avatar.setSpeechText("Please touch"); break;
     case SessionState::Starting: avatar.setSpeechText("Starting..."); break;
@@ -429,7 +456,7 @@ void GPTLive::webSocketProcess()
         Serial.printf("[FD] Sent=%u samples (continues during output)\n", (unsigned)sentSamples);
         sentLogAt = millis();
     }
-    avatar.setSpeechText(speaking ? "" : "Listening...");
+    avatar.setSpeechText("Listening...");
     delay(1);
 }
 
@@ -553,6 +580,9 @@ String GPTLive::executeTool(ToolJob& job)
 
 void GPTLive::resetToolCalls()
 {
+#ifdef GPTLIVE_XANGI
+    resetXangi();
+#endif
     toolGeneration.fetch_add(1);
     ToolJob* job = nullptr;
     if(toolRequests) while(xQueueReceive(toolRequests, &job, 0) == pdTRUE){

@@ -58,4 +58,4 @@ AEC／ノイズ抑制／再生中の送信マスクは実装していない。�
 
 共有クロックは24 kHzで固定し、ES7210／AW88298の初期化をM5Unifiedから直接I2Sへ引き継ぐ。画面・電源・I2CにはM5Unifiedを引き続き使用する。実機成功はビルド成功と区別する。
 
-参照・設計・確認結果は [ステアリング](codex/steering/20261015-gptlive-full-duplex.md) を参照。
+参照・設計・確認結果は [ステアリング](../codex/steering/20261015-gptlive-full-duplex.md) を参照。
