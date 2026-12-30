@@ -298,8 +298,9 @@ void handleNotFound(){
 }
 
 void handle_speech() {
-#ifdef GPTLIVE_FULL_DUPLEX
-  server.send(503, "text/plain", "Speech API is disabled in the full-duplex experiment");
+#if defined(REALTIME_API) && !defined(REALTIME_API_WITH_TTS)
+  // Realtime API構成では別TTSを初期化しないため、GPT-Live全二重時と同様に503を返す
+  server.send(503, "text/plain", "Speech API is unavailable in the Realtime API configuration without TTS");
   return;
 #endif
   if(robot == nullptr){
