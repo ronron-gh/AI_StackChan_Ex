@@ -1,29 +1,120 @@
 # CI documents: https://docs.platformio.org/en/latest/integration/ci/github-actions.html#integration
 name: PlatformIO CI
 
-on: [push]
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-simple:
     runs-on: ubuntu-latest
-    strategy:
+    strategy: &boards
       matrix:
         pio_env: ["m5stack-core2-realtime", "m5stack-cores3-realtime"]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/cache@v5
+      - &cache
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cache/pip
             ~/.platformio/.cache
           key: ${{ runner.os }}-pio
-      - uses: actions/setup-python@v6
+      - &python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - name: Install PlatformIO Core
+      - &install
+        name: Install PlatformIO Core
         run: pip install --upgrade platformio
-      - name: Build PlatformIO
+      - &build
+        name: Build PlatformIO
         run: pio run --environment=$PIO_ENV
         working-directory: ./firmware
         env:
           PIO_ENV: ${{ matrix.pio_env }}
+
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    needs: build-simple
+    runs-on: ubuntu-latest
+    outputs:
+      candidate: ${{ steps.merge.outputs.candidate }}
+    steps:
+      - &history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - &merge
+        name: Prepare reproducible develop merge
+        id: merge
+        shell: bash
+        run: |
+          git fetch --no-tags origin refs/heads/main refs/heads/develop
+          base=$(git rev-parse --verify refs/remotes/origin/develop)
+          if [[ $(git rev-parse FETCH_HEAD) != "$GITHUB_SHA" ]]; then
+            echo "Skipping stale main run"
+            exit 0
+          fi
+          if git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
+            echo "Already synchronized"
+            exit 0
+          fi
+          candidate=$GITHUB_SHA
+          if ! git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
+            if ! tree=$(git merge-tree --write-tree "$base" "$GITHUB_SHA"); then
+              echo "::error::Cannot merge main into develop. Resolve conflicts manually."
+              exit 1
+            fi
+            # Recreate the same commit in each job without sharing writable artifacts.
+            export GIT_AUTHOR_DATE="$(git show -s --format=%cI "$GITHUB_SHA")"
+            export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+            candidate=$(git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$tree" -p "$base" -p "$GITHUB_SHA" -m 'Merge main into develop')
+          fi
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+
+  build-merge:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != '' && needs.prepare.outputs.candidate != github.sha
+    runs-on: ubuntu-latest
+    strategy: *boards
+    steps:
+      - *history
+      - *merge
+      - name: Check out exact merge
+        env:
+          EXPECTED: ${{ needs.prepare.outputs.candidate }}
+          ACTUAL: ${{ steps.merge.outputs.candidate }}
+        run: |
+          test "$ACTUAL" = "$EXPECTED" || { echo "Branches changed. Rerun from main."; exit 1; }
+          git checkout --detach "$EXPECTED"
+      - *cache
+      - *python
+      - *install
+      - *build
+
+  sync:
+    needs: [prepare, build-merge]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.candidate != '' &&
+      (needs.prepare.outputs.candidate == github.sha || needs.build-merge.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - *history
+      - *merge
+      - name: Push verified commit to develop
+        if: steps.merge.outputs.candidate != ''
+        env:
+          EXPECTED: ${{ needs.prepare.outputs.candidate }}
+          ACTUAL: ${{ steps.merge.outputs.candidate }}
+        run: |
+          test "$ACTUAL" = "$EXPECTED" || { echo "Branches changed. Rerun from main."; exit 1; }
+          git push origin "$EXPECTED:refs/heads/develop"
