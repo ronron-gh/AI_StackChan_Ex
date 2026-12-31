@@ -104,44 +104,6 @@ bool parse_yaml_file(fs::FS& fs, const char* path, DynamicJsonDocument& doc)
   return !deserializeYml(doc, yaml.c_str());
 }
 
-String quote_yaml_string(const String& value)
-{
-  String quoted = "\"";
-  for(size_t i = 0; i < value.length(); i++){
-    char c = value.charAt(i);
-    if(c == '\\' || c == '"'){
-      quoted += '\\';
-    }
-    quoted += c;
-  }
-  quoted += "\"";
-  return quoted;
-}
-
-String json_string_or_empty(JsonVariantConst value)
-{
-  if(value.is<const char*>()){
-    return value.as<String>();
-  }
-  return "";
-}
-
-int json_int_or(JsonVariantConst value, int default_value)
-{
-  if(value.is<int>()){
-    return value.as<int>();
-  }
-  return default_value;
-}
-
-bool json_bool_or(JsonVariantConst value, bool default_value)
-{
-  if(value.is<bool>()){
-    return value.as<bool>();
-  }
-  return default_value;
-}
-
 bool validate_mcp_servers(JsonObjectConst llm, String* error)
 {
   JsonVariantConst value = llm["mcpServers"];
@@ -190,73 +152,101 @@ bool validate_mcp_servers(JsonObjectConst llm, String* error)
   return true;
 }
 
-String build_secret_yaml(JsonObjectConst sec)
+// 既存設定へ画面から受け取った項目だけを反映する。
+// オブジェクトは再帰的にマージし、スカラーと配列は置き換える。
+// 画面にない設定（TTS/STTのAPIキー、llm.model、speed等）を消さないための処理。
+void merge_config_json(JsonVariant dst, JsonVariantConst src)
 {
-  JsonObjectConst wifi = sec["wifi"];
-  JsonObjectConst apikey = sec["apikey"];
-  String yaml;
-  yaml += "wifi:\n";
-  yaml += "  ssid: " + quote_yaml_string(json_string_or_empty(wifi["ssid"])) + "\n";
-  yaml += "  password: " + quote_yaml_string(json_string_or_empty(wifi["password"])) + "\n";
-  yaml += "apikey:\n";
-  yaml += "  aiservice: " + quote_yaml_string(json_string_or_empty(apikey["aiservice"])) + "\n";
-  yaml += "  tts: " + quote_yaml_string(json_string_or_empty(apikey["tts"])) + "\n";
-  yaml += "  stt: " + quote_yaml_string(json_string_or_empty(apikey["stt"])) + "\n";
-  return yaml;
-}
-
-String build_basic_yaml(JsonObjectConst basic)
-{
-  JsonObjectConst servo = basic["servo"];
-  String servo_type = json_string_or_empty(basic["servo_type"]);
-  if(servo_type.length() == 0){
-    servo_type = "PWM";
-  }
-  String yaml;
-  yaml += "servo:\n";
-  yaml += "  pin:\n";
-  yaml += "    x: " + String(json_int_or(servo["pin"]["x"], 33)) + "\n";
-  yaml += "    y: " + String(json_int_or(servo["pin"]["y"], 32)) + "\n";
-  yaml += "  offset:\n";
-  yaml += "    x: " + String(json_int_or(servo["offset"]["x"], 0)) + "\n";
-  yaml += "    y: " + String(json_int_or(servo["offset"]["y"], 0)) + "\n";
-  yaml += "  center:\n";
-  yaml += "    x: " + String(json_int_or(servo["center"]["x"], 90)) + "\n";
-  yaml += "    y: " + String(json_int_or(servo["center"]["y"], 90)) + "\n";
-  yaml += "  lower_limit:\n";
-  yaml += "    x: " + String(json_int_or(servo["lower_limit"]["x"], 0)) + "\n";
-  yaml += "    y: " + String(json_int_or(servo["lower_limit"]["y"], 60)) + "\n";
-  yaml += "  upper_limit:\n";
-  yaml += "    x: " + String(json_int_or(servo["upper_limit"]["x"], 180)) + "\n";
-  yaml += "    y: " + String(json_int_or(servo["upper_limit"]["y"], 90)) + "\n";
-  yaml += "takao_base: ";
-  yaml += json_bool_or(basic["takao_base"], false) ? "true\n" : "false\n";
-  yaml += "servo_type: " + quote_yaml_string(servo_type) + "\n";
-  return yaml;
-}
-
-String build_extend_yaml(JsonObjectConst ex)
-{
-  JsonObjectConst llm = ex["llm"];
-  String yaml;
-  yaml += "llm:\n";
-  yaml += "  type: " + String(json_int_or(llm["type"], LLM_TYPE_CHATGPT)) + "\n";
-  yaml += "  enableMemory: ";
-  yaml += json_bool_or(llm["enableMemory"], false) ? "true\n" : "false\n";
-  JsonArrayConst servers = llm["mcpServers"].as<JsonArrayConst>();
-  if(servers.size() == 0){
-    yaml += "  mcpServers: []\n";
+  if(dst.is<JsonObject>() && src.is<JsonObjectConst>()){
+    JsonObject dst_obj = dst.as<JsonObject>();
+    for(JsonPairConst kv : src.as<JsonObjectConst>()){
+      merge_config_json(dst_obj[kv.key()], kv.value());
+    }
   }else{
-    yaml += "  mcpServers:\n";
-    for(JsonObjectConst server : servers){
-      yaml += "    - name: " + quote_yaml_string(server["name"].as<String>()) + "\n";
-      yaml += "      disabled: ";
-      yaml += server["disabled"].as<bool>() ? "true\n" : "false\n";
-      yaml += "      url: " + quote_yaml_string(server["url"].as<String>()) + "\n";
-      yaml += "      port: " + String(server["port"].as<int>()) + "\n";
+    dst.set(src);
+  }
+}
+
+// 既存YAMLを土台に submitted の項目だけを置き換えたYAMLを返す。
+// 既存ファイルが無い場合は submitted のみで新規作成する。
+// 既存ファイルが解析できない場合は、設定を失わないよう失敗として上書きしない。
+bool build_merged_yaml(const char* path, JsonObjectConst submitted, String& yaml, String* error)
+{
+  if(submitted.isNull()){
+    if(error != nullptr){
+      *error = String("Missing config object for ") + path;
+    }
+    return false;
+  }
+  DynamicJsonDocument doc(8192);
+  String existing = read_text_file(SPIFFS, path);
+  if(existing.length() > 0){
+    DeserializationError err = deserializeYml(doc, existing.c_str());
+    if(err || !doc.is<JsonObject>()){
+      if(error != nullptr){
+        *error = String("Cannot parse existing ") + path + ": " + err.c_str();
+      }
+      return false;
+    }
+  }else{
+    doc.to<JsonObject>();
+  }
+  merge_config_json(doc.as<JsonVariant>(), submitted);
+  if(doc.overflowed()){
+    if(error != nullptr){
+      *error = String("Config too large: ") + path;
+    }
+    return false;
+  }
+  yaml = "";
+  if(serializeYml(doc.as<JsonVariant>(), yaml) == 0 || yaml.length() == 0){
+    if(error != nullptr){
+      *error = String("Cannot serialize ") + path;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool build_secret_yaml(JsonObjectConst sec, String& yaml, String* error)
+{
+  if(!build_merged_yaml(SPIFFS_SEC_CONFIG_PATH, sec, yaml, error)){
+    return false;
+  }
+  // 新規作成時など、検証に必要なキーが無い場合は空文字で補う。
+  // 既存の apikey.tts / apikey.stt はマージで保持される。
+  DynamicJsonDocument doc(2048);
+  if(deserializeYml(doc, yaml.c_str())){
+    if(error != nullptr){
+      *error = "Cannot parse merged SC_SecConfig.yaml";
+    }
+    return false;
+  }
+  bool changed = false;
+  const char* wifi_keys[] = {"ssid", "password"};
+  for(const char* key : wifi_keys){
+    if(!doc["wifi"][key].is<const char*>()){
+      doc["wifi"][key] = "";
+      changed = true;
     }
   }
-  return yaml;
+  const char* apikey_keys[] = {"aiservice", "tts", "stt"};
+  for(const char* key : apikey_keys){
+    if(!doc["apikey"][key].is<const char*>()){
+      doc["apikey"][key] = "";
+      changed = true;
+    }
+  }
+  if(changed){
+    yaml = "";
+    if(serializeYml(doc.as<JsonVariant>(), yaml) == 0 || yaml.length() == 0){
+      if(error != nullptr){
+        *error = "Cannot serialize SC_SecConfig.yaml";
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 void handleRoot() {
@@ -460,10 +450,8 @@ void handle_config_get() {
   servo["offset"]["y"] = 0;
   servo["center"]["x"] = 90;
   servo["center"]["y"] = 90;
-  servo["lower_limit"]["x"] = 0;
-  servo["lower_limit"]["y"] = 60;
-  servo["upper_limit"]["x"] = 180;
-  servo["upper_limit"]["y"] = 90;
+  // lower_limit / upper_limit は未設定なら返さない。
+  // 既定値を返すと、保存時に可動範囲が書き換わってしまうため。
   basic["takao_base"] = false;
   basic["servo_type"] = "PWM";
   DynamicJsonDocument basic_doc(2048);
@@ -474,10 +462,18 @@ void handle_config_get() {
     servo["offset"]["y"] = basic_doc["servo"]["offset"]["y"] | 0;
     servo["center"]["x"] = basic_doc["servo"]["center"]["x"] | 90;
     servo["center"]["y"] = basic_doc["servo"]["center"]["y"] | 90;
-    servo["lower_limit"]["x"] = basic_doc["servo"]["lower_limit"]["x"] | 0;
-    servo["lower_limit"]["y"] = basic_doc["servo"]["lower_limit"]["y"] | 60;
-    servo["upper_limit"]["x"] = basic_doc["servo"]["upper_limit"]["x"] | 180;
-    servo["upper_limit"]["y"] = basic_doc["servo"]["upper_limit"]["y"] | 90;
+    if(basic_doc["servo"]["lower_limit"]["x"].is<int>()){
+      servo["lower_limit"]["x"] = basic_doc["servo"]["lower_limit"]["x"].as<int>();
+    }
+    if(basic_doc["servo"]["lower_limit"]["y"].is<int>()){
+      servo["lower_limit"]["y"] = basic_doc["servo"]["lower_limit"]["y"].as<int>();
+    }
+    if(basic_doc["servo"]["upper_limit"]["x"].is<int>()){
+      servo["upper_limit"]["x"] = basic_doc["servo"]["upper_limit"]["x"].as<int>();
+    }
+    if(basic_doc["servo"]["upper_limit"]["y"].is<int>()){
+      servo["upper_limit"]["y"] = basic_doc["servo"]["upper_limit"]["y"].as<int>();
+    }
     basic["takao_base"] = basic_doc["takao_base"] | false;
     basic["servo_type"] = basic_doc["servo_type"].as<String>().length() > 0
                          ? basic_doc["servo_type"].as<String>()
@@ -508,9 +504,8 @@ void handle_config_get() {
     }
   }else{
     ex_config_s ex_config = system_config.getExConfig();
-    if(ex_config.llm.type == LLM_TYPE_CHATGPT || ex_config.llm.type == LLM_TYPE_GEMINI){
-      llm["type"] = ex_config.llm.type;
-    }
+    // 画面の選択肢（0/3）以外の llm.type もそのまま返し、保存で丸めない
+    llm["type"] = ex_config.llm.type;
     llm["enableMemory"] = ex_config.llm.enableMemory;
     for(int i = 0; i < ex_config.llm.nMcpServers && i < LLM_N_MCP_SERVERS_MAX; i++){
       JsonObject server = mcp_servers.createNestedObject();
@@ -545,9 +540,17 @@ void handle_config_post() {
     return;
   }
 
-  String sec_yaml = build_secret_yaml(request["sec"]);
-  String basic_yaml = build_basic_yaml(request["basic"]);
-  String ex_yaml = build_extend_yaml(request["ex"]);
+  // 既存YAMLを土台に、画面から受け取った項目だけを置き換える。
+  // 3ファイル分を先に生成し、失敗したらどれも書き込まない。
+  String sec_yaml;
+  String basic_yaml;
+  String ex_yaml;
+  if(!build_secret_yaml(request["sec"], sec_yaml, &error)
+     || !build_merged_yaml(SPIFFS_BASIC_CONFIG_PATH, request["basic"], basic_yaml, &error)
+     || !build_merged_yaml(SPIFFS_EX_CONFIG_PATH, request["ex"], ex_yaml, &error)){
+    server.send(500, "text/plain", error.length() > 0 ? error : String("Failed to build config YAML"));
+    return;
+  }
 
   if(!system_config.saveSecretConfigYaml(SPIFFS, SPIFFS_SEC_CONFIG_PATH, sec_yaml, &error)){
     server.send(400, "text/plain", error.length() > 0 ? error : String("Invalid SC_SecConfig.yaml"));
