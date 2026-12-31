@@ -301,8 +301,9 @@ void Robot::initTTS(StackchanExConfig& config){
 
 void Robot::speech(String text)
 {
-#ifdef GPTLIVE_FULL_DUPLEX
-  Serial.println("[FD] Separate TTS is disabled in the full-duplex experiment");
+#if defined(REALTIME_API) && !defined(REALTIME_API_WITH_TTS)
+  // Realtime API構成では別TTSを初期化しないため、未初期化のttsを参照しない
+  Serial.println("Separate TTS is unavailable in the Realtime API configuration without TTS");
   return;
 #endif
   if(text != ""){
