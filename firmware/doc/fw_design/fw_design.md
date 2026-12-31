@@ -394,7 +394,8 @@ Web アプリの入口 `/` として `home.html` を返す。`home.html` には�
   - `sec`: Wi-Fi と API key
   - `basic`: Servo 設定
   - `ex`: Realtime AI Service、Enable Memory、最大5件のMCPサーバー設定
-- `POST /config`: POST body の JSON を検証し、SPIFFS に `SC_SecConfig.yaml`、`SC_BasicConfig.yaml`、`SC_ExConfig.yaml` として保存する。
+- `POST /config`: POST body の JSON を検証し、SPIFFS に `SC_SecConfig.yaml`、`SC_BasicConfig.yaml`、`SC_ExConfig.yaml` として保存する。保存時は既存YAMLを土台に、POSTされた項目だけを置き換える（オブジェクトは再帰マージ、スカラー・配列は置換）。画面にない設定（TTS/STTのAPIキー、`llm.model`、`tts`/`stt`/`wakeword`等のセクション、Basicの`speed`/`bluetooth`/`balloon`等）は保持される。既存YAMLが解析できない場合は上書きせずエラーを返す。YAMLのコメントと書式は保存時に失われる。
+  - 設定画面は画面にない `apikey.tts` / `apikey.stt` を送信しない。`llm.type` が画面の選択肢（0/3）以外の場合は現在の値を選択肢として表示し、保存で0に丸めない。サーボの `lower_limit` / `upper_limit` は未設定なら `GET /config` で既定値を補わず空欄とし、空欄のまま保存した場合は既存状態を保持する。
 - `POST /config/restart`: 設定反映のため再起動する。
 
 設定の永続化は[保存処理](#保存処理)を参照。

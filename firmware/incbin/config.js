@@ -162,6 +162,24 @@ document.addEventListener('DOMContentLoaded', function () {
     input.value = Number.isFinite(Number(value)) ? String(value) : '0';
   }
 
+  // 未設定の項目は空欄のままにし、保存時に既定値を書き込まない
+  function setOptionalNumber(input, value) {
+    input.value = (value === undefined || value === null || !Number.isFinite(Number(value)))
+      ? ''
+      : String(value);
+  }
+
+  function collectLimit(xInput, yInput) {
+    const limit = {};
+    if (xInput.value.trim() !== '' && Number.isFinite(Number(xInput.value))) {
+      limit.x = Number(xInput.value);
+    }
+    if (yInput.value.trim() !== '' && Number.isFinite(Number(yInput.value))) {
+      limit.y = Number(yInput.value);
+    }
+    return limit;
+  }
+
   function setBoolSelect(select, value) {
     select.value = value ? 'true' : 'false';
   }
@@ -228,7 +246,25 @@ document.addEventListener('DOMContentLoaded', function () {
     fields.aiApiKey.value = apikey.aiservice || '';
     fields.aiService.querySelector('option[value="0"]').textContent =
       (config.ui && config.ui.openaiServiceLabel) || 'OpenAI Realtime';
-    fields.aiService.value = String(llm.type === 3 ? 3 : 0);
+    // 画面の選択肢（0/3）以外の llm.type は現在の値として保持し、保存で0に丸めない
+    const llmType = Number.isInteger(llm.type) ? llm.type : 0;
+    const currentOption = fields.aiService.querySelector('option[data-current-type]');
+    if (currentOption) {
+      currentOption.remove();
+    }
+    if (llmType !== 0 && llmType !== 3) {
+      const typeNames = {
+        1: 'ModuleLLM',
+        2: 'ModuleLLM (Function Calling)',
+        4: 'OpenAI Compatible'
+      };
+      const option = document.createElement('option');
+      option.value = String(llmType);
+      option.dataset.currentType = 'true';
+      option.textContent = (typeNames[llmType] || 'Custom') + ' (current, type: ' + llmType + ')';
+      fields.aiService.appendChild(option);
+    }
+    fields.aiService.value = String(llmType);
     setBoolSelect(fields.enableMemory, !!llm.enableMemory);
     const mcpServers = Array.isArray(llm.mcpServers) ? llm.mcpServers : [];
     mcpFields.forEach(function (mcp, index) {
@@ -259,10 +295,10 @@ document.addEventListener('DOMContentLoaded', function () {
     setNumber(fields.offsetY, Number.isFinite(Number(offset.y)) ? Number(offset.y) : 0);
     setNumber(fields.centerX, Number.isFinite(Number(center.x)) ? Number(center.x) : 90);
     setNumber(fields.centerY, Number.isFinite(Number(center.y)) ? Number(center.y) : 90);
-    setNumber(fields.lowerX, Number.isFinite(Number(lower.x)) ? Number(lower.x) : 0);
-    setNumber(fields.lowerY, Number.isFinite(Number(lower.y)) ? Number(lower.y) : 60);
-    setNumber(fields.upperX, Number.isFinite(Number(upper.x)) ? Number(upper.x) : 180);
-    setNumber(fields.upperY, Number.isFinite(Number(upper.y)) ? Number(upper.y) : 90);
+    setOptionalNumber(fields.lowerX, lower.x);
+    setOptionalNumber(fields.lowerY, lower.y);
+    setOptionalNumber(fields.upperX, upper.x);
+    setOptionalNumber(fields.upperY, upper.y);
     setBoolSelect(fields.takaoBase, !!basic.takao_base);
   }
 
@@ -289,16 +325,17 @@ document.addEventListener('DOMContentLoaded', function () {
         port: port
       });
     });
-    return {
+    const lowerLimit = collectLimit(fields.lowerX, fields.lowerY);
+    const upperLimit = collectLimit(fields.upperX, fields.upperY);
+    const config = {
       sec: {
         wifi: {
           ssid: fields.wifiSsid.value,
           password: fields.wifiPassword.value
         },
         apikey: {
-          aiservice: fields.aiApiKey.value,
-          tts: '',
-          stt: ''
+          // tts / stt のAPIキーは画面にないため送らず、既存値を保持する
+          aiservice: fields.aiApiKey.value
         }
       },
       basic: {
@@ -316,14 +353,6 @@ document.addEventListener('DOMContentLoaded', function () {
           center: {
             x: numberValue(fields.centerX, 90),
             y: numberValue(fields.centerY, 90)
-          },
-          lower_limit: {
-            x: numberValue(fields.lowerX, 0),
-            y: numberValue(fields.lowerY, 60)
-          },
-          upper_limit: {
-            x: numberValue(fields.upperX, 180),
-            y: numberValue(fields.upperY, 90)
           }
         }
       },
@@ -335,6 +364,14 @@ document.addEventListener('DOMContentLoaded', function () {
         }
       }
     };
+    // 空欄の可動範囲は送らず、既存状態（未設定を含む）を保持する
+    if (Object.keys(lowerLimit).length > 0) {
+      config.basic.servo.lower_limit = lowerLimit;
+    }
+    if (Object.keys(upperLimit).length > 0) {
+      config.basic.servo.upper_limit = upperLimit;
+    }
+    return config;
   }
 
   async function loadConfig() {
